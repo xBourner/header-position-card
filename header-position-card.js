@@ -1,13 +1,38 @@
 const CARD_TYPE = "custom:header-position-card";
 const BREAKPOINTS = ["mobile", "tablet", "desktop", "wide", "custom"];
 const SCOPE_RANK = { page: 1, dashboard: 2, global: 3 };
-const PAGE_HEADER_SELECTOR =
-  "app-header, .header, ha-top-app-bar, ha-top-app-bar-fixed";
-const IOS_INSET = "calc(env(safe-area-inset-bottom) * 0.5)";
-const TAB_STYLE_ID = "header-position-card-tab-style";
-const MINIMAL_STYLE_ID = "header-position-card-minimal-style";
+const MOBILE_MAX_WIDTH = 767;
+const STYLE_ID = "header-position-card-style";
+const LEGACY_STYLE_IDS = [
+  "header-position-card-tab-style",
+  "header-position-card-minimal-style",
+];
+const DESIGN_ATTR = "data-header-position";
+const GLOBAL_STORAGE_KEY = "header-position-card-global";
+
+// Home Assistant exposes the device insets as --safe-area-inset-*. The
+// companion apps feed them through --app-safe-area-inset-* (in px), otherwise
+// they fall back to env(). env() alone is unreliable in the Android WebView, so
+// always read the HA variables first.
+const SAFE_TOP = "var(--safe-area-inset-top, env(safe-area-inset-top, 0px))";
+const SAFE_BOTTOM =
+  "var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px))";
+
+function isIos() {
+  const ua = navigator.userAgent;
+  // iPadOS 13+ reports itself as "Macintosh"
+  return (
+    /iPad|iPhone|iPod/.test(ua) ||
+    (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)
+  );
+}
+
+// iOS: the home indicator stays reachable with half of its inset.
+// Android (gesture / navigation bar) and everything else: the full inset.
+const BOTTOM_INSET = isIos() ? `calc(${SAFE_BOTTOM} * 0.5)` : SAFE_BOTTOM;
+
 const TAB_ACTIVE_CSS = `
-  ha-tab-group-tab[active] {
+  [${DESIGN_ATTR}] ha-tab-group-tab[active] {
       border-block-end: none !important;
       border-block-start: 2px solid var(--ha-tab-indicator-color, var(--primary-color)) !important;
   }
@@ -19,8 +44,6 @@ const HEADER_PROPS = [
   "padding",
   "padding-top",
   "padding-bottom",
-  "border-bottom",
-  "border-top",
   "left",
   "right",
   "width",
@@ -29,19 +52,6 @@ const HEADER_PROPS = [
   "box-shadow",
   "z-index",
   "margin",
-  "color",
-];
-const TOOLBAR_PROPS = [
-  "border-bottom",
-  "border-top",
-  "background",
-  "border-radius",
-  "margin",
-  "border",
-  "box-shadow",
-  "color",
-  "transition",
-  "overflow",
 ];
 
 function normalizeStyle(style) {
@@ -55,6 +65,19 @@ function normalizeStyle(style) {
     .filter((s) => s && s !== "none");
 }
 
+function normalizeConfig(config) {
+  const newConfig = { ...config, Style: normalizeStyle(config?.Style) };
+
+  if (!["default", "minimal"].includes(newConfig.Design)) {
+    newConfig.Design = "default";
+  }
+
+  const customWidth = Number(newConfig.custom_width);
+  newConfig.custom_width = Number.isFinite(customWidth) ? customWidth : 0;
+
+  return newConfig;
+}
+
 function bpScope(config, bp) {
   if (config?.[`global_${bp}`] === true) return "global";
   if (config?.[`dashboard_${bp}`] === true) return "dashboard";
@@ -62,14 +85,14 @@ function bpScope(config, bp) {
   return null;
 }
 
-function hasActiveBreakpoint(config) {
-  return BREAKPOINTS.some((bp) => bpScope(config, bp) !== null);
+function hasScope(config, prefix) {
+  return BREAKPOINTS.some((bp) => config?.[`${prefix}_${bp}`] === true);
 }
 
 function bpInRange(bp, width, config) {
   switch (bp) {
     case "mobile":
-      return width <= 767;
+      return width <= MOBILE_MAX_WIDTH;
     case "tablet":
       return width >= 768 && width <= 1023;
     case "desktop":
@@ -83,35 +106,57 @@ function bpInRange(bp, width, config) {
   }
 }
 
-function isIosWebViewOrStandalone() {
-  const ua = navigator.userAgent;
-  const isIos = /iPad|iPhone|iPod/.test(ua);
-  return isIos && (navigator.standalone || /Mobile/.test(ua));
+function matchScope(config, width = window.innerWidth) {
+  if (!config) return null;
+  let scope = null;
+
+  for (const bp of BREAKPOINTS) {
+    const s = bpScope(config, bp);
+    if (!s || !bpInRange(bp, width, config)) continue;
+    if (!scope || SCOPE_RANK[s] > SCOPE_RANK[scope]) scope = s;
+  }
+  return scope;
+}
+
+function loadGlobal() {
+  try {
+    const raw = localStorage.getItem(GLOBAL_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function saveGlobal(entry) {
+  try {
+    if (entry) localStorage.setItem(GLOBAL_STORAGE_KEY, JSON.stringify(entry));
+    else localStorage.removeItem(GLOBAL_STORAGE_KEY);
+  } catch (e) {
+    // storage unavailable (private mode etc.) – global mode stays per session
+  }
 }
 
 class HeaderPosition {
   constructor() {
-    this.config = { Style: [] };
-    this.cardConfig = { Style: [] };
-    this.dashboardConfig = null;
-    this._dashboardHeader = null;
-    this._dashboardState = null;
-    this._dashboardTimer = null;
-    this._resizeTimer = null;
-    this._editTimer = null;
-    this._lastEdit = undefined;
+    // card instances currently attached to the DOM (= the visible view)
+    this._cards = new Set();
+    // { source: dashboard url path, config } of the last seen global card
+    this._global = loadGlobal();
+    this._scanCache = new WeakMap();
+    this._styled = new Map();
+    this._viewContainer = null;
+    this._state = null;
+    this._checkTimer = null;
+    this._observer = null;
     this._panelObserver = null;
     this._observedPanel = null;
     this._rootObserver = null;
     this._observedRoot = null;
-    this._observer = null;
-    this._usingGlobal = false;
-    this._scanCache = new WeakMap();
-    this._designs = new WeakMap();
-    this._boundChange = this._onChange.bind(this);
-    this._boundCheck = this._scheduleDashboardCheck.bind(this);
-    this._boundResize = this._onResize.bind(this);
-    this._boundEdit = this._onEditCheck.bind(this);
+    this._toolbar = null;
+    this._scrollListener = null;
+    this._clickHandler = null;
+    this._boundSchedule = () => this.scheduleCheck();
+    this._boundResize = () => this.scheduleCheck(100);
   }
 
   get _haMainRoot() {
@@ -124,93 +169,19 @@ class HeaderPosition {
     return this._haMainRoot?.querySelector("ha-panel-lovelace");
   }
 
-  get huiRootElement() {
-    return this._lovelacePanel?.shadowRoot?.querySelector("hui-root")
-      ?.shadowRoot;
+  register(card) {
+    this._cards.delete(card);
+    this._cards.add(card);
+    this.scheduleCheck();
   }
 
-  _pageHeaders() {
-    const pages = this._haMainRoot?.querySelectorAll(
-      "partial-panel-resolver > *",
-    );
-    const headers = [];
-    pages?.forEach((page) => {
-      const header = page.shadowRoot?.querySelector(PAGE_HEADER_SELECTOR);
-      if (header) headers.push(header);
-    });
-    return headers;
-  }
-
-  setConfig(config) {
-    this.cardConfig = this._normalizeConfig(config);
-
-    if (this._readDashboardConfig()) {
-      this._scheduleDashboardCheck();
-      return;
-    }
-
-    this.config = this.cardConfig;
-    this.applyChanges();
-  }
-
-  _normalizeConfig(config) {
-    const newConfig = { ...config, Style: normalizeStyle(config?.Style) };
-
-    if (!["default", "minimal"].includes(newConfig.Design)) {
-      newConfig.Design = "default";
-    }
-
-    const customWidth = Number(newConfig.custom_width);
-    newConfig.custom_width = Number.isFinite(customWidth) ? customWidth : 0;
-
-    return newConfig;
-  }
-
-  applyChanges() {
-    const { applyHeader, isGlobal } = this._matchBreakpoints(this.config);
-
-    if (applyHeader) {
-      if (isGlobal) {
-        this.activateGlobal();
-      } else {
-        this.deactivateGlobal();
-        this.applyHeaderPositionChanges();
-      }
-    } else {
-      this.deactivateGlobal();
-      this.resetHeader();
-    }
-  }
-
-  _matchBreakpoints(config) {
-    const width = window.innerWidth;
-    let scope = null;
-
-    for (const bp of BREAKPOINTS) {
-      const s = bpScope(config, bp);
-      if (!s || !bpInRange(bp, width, config)) continue;
-      if (!scope || SCOPE_RANK[s] > SCOPE_RANK[scope]) scope = s;
-    }
-
-    return {
-      applyHeader: scope !== null,
-      isGlobal: scope === "global",
-      scope,
-    };
-  }
-
-  activateGlobal() {
-    this._usingGlobal = true;
-    this.applyGlobal();
-  }
-
-  deactivateGlobal() {
-    this._usingGlobal = false;
+  unregister(card) {
+    if (this._cards.delete(card)) this.scheduleCheck();
   }
 
   listen() {
-    window.addEventListener("location-changed", this._boundChange);
-    window.addEventListener("popstate", this._boundChange);
+    window.addEventListener("location-changed", this._boundSchedule);
+    window.addEventListener("popstate", this._boundSchedule);
     window.addEventListener("resize", this._boundResize);
     this.startObserver();
   }
@@ -226,9 +197,9 @@ class HeaderPosition {
       return;
     }
 
-    this._observer = new MutationObserver(this._boundChange);
+    this._observer = new MutationObserver(this._boundSchedule);
     this._observer.observe(target, { childList: true, subtree: true });
-    this._scheduleDashboardCheck();
+    this.scheduleCheck();
   }
 
   isEditMode() {
@@ -237,149 +208,103 @@ class HeaderPosition {
     return new URLSearchParams(window.location.search).get("edit") === "1";
   }
 
-  _onEditCheck() {
-    clearTimeout(this._editTimer);
-    this._editTimer = setTimeout(() => {
-      const edit = this.isEditMode();
-      if (edit === this._lastEdit) return;
-      this._lastEdit = edit;
+  scheduleCheck(delay = 50) {
+    clearTimeout(this._checkTimer);
+    this._checkTimer = setTimeout(() => this._check(), delay);
+  }
 
-      if (this.dashboardConfig) {
-        this._scheduleDashboardCheck();
-      } else if (hasActiveBreakpoint(this.config)) {
-        this.applyChanges();
+  _check(attempt = 0) {
+    const panel = this._lovelacePanel;
+    const root =
+      panel?.shadowRoot?.querySelector("hui-root")?.shadowRoot || null;
+    this._observePanel(panel);
+    this._observeRoot(root);
+
+    const header = root?.querySelector(".header") || null;
+    const lovelace = panel?.lovelace;
+
+    if (panel && (!lovelace?.config || !header)) {
+      if (attempt < 20) {
+        this._checkTimer = setTimeout(() => this._check(attempt + 1), 250);
       }
-    }, 50);
-  }
-
-  _onChange() {
-    this._onEditCheck();
-
-    if (this._usingGlobal && !this._readDashboardConfig()) {
-      this.applyGlobal();
-    }
-    this._scheduleDashboardCheck();
-  }
-
-  _onResize() {
-    this._scheduleDashboardCheck();
-
-    clearTimeout(this._resizeTimer);
-    this._resizeTimer = setTimeout(() => {
-      if (this.dashboardConfig || this._readDashboardConfig()) return;
-      if (!hasActiveBreakpoint(this.config)) return;
-      this.applyChanges();
-    }, 100);
-  }
-
-  _readDashboardConfig(panel = this._lovelacePanel) {
-    const lovelaceConfig = panel?.lovelace?.config;
-    if (!lovelaceConfig) return null;
-
-    if (!this._scanCache.has(lovelaceConfig)) {
-      this._scanCache.set(
-        lovelaceConfig,
-        this._findDashboardCard(lovelaceConfig),
-      );
+      return;
     }
 
-    const card = this._scanCache.get(lovelaceConfig);
-    if (!card) return null;
+    if (lovelace) this._rememberGlobal(lovelace);
 
-    return this._matchBreakpoints(card).scope === "dashboard" ? card : null;
+    const match = header ? this._resolve(lovelace.config) : null;
+    this._apply(match, match ? header : null);
   }
 
-  _findDashboardCard(node, depth = 0) {
-    if (!node || typeof node !== "object" || depth > 12) return null;
+  // Which configuration applies to the dashboard that is shown right now:
+  // 1. a card on the current view (any scope, also the editor preview)
+  // 2. a card somewhere on this dashboard with "dashboard" or "global" scope
+  // 3. the last known global card from any dashboard
+  _resolve(lovelaceConfig) {
+    const width = window.innerWidth;
+
+    for (const card of [...this._cards].reverse()) {
+      const scope = matchScope(card.positionConfig, width);
+      if (scope) return { config: card.positionConfig, scope };
+    }
+
+    const { dashboard } = this._scan(lovelaceConfig);
+    const dashboardScope = matchScope(dashboard, width);
+    if (dashboardScope === "dashboard" || dashboardScope === "global") {
+      return { config: dashboard, scope: dashboardScope };
+    }
+
+    const globalConfig = this._global?.config;
+    if (matchScope(globalConfig, width) === "global") {
+      return { config: globalConfig, scope: "global" };
+    }
+
+    return null;
+  }
+
+  _rememberGlobal(lovelace) {
+    const source = lovelace.urlPath || "lovelace";
+    const found = this._scan(lovelace.config).global;
+
+    if (found) {
+      const entry = { source, config: found };
+      if (JSON.stringify(entry) !== JSON.stringify(this._global)) {
+        this._global = entry;
+        saveGlobal(entry);
+      }
+    } else if (this._global?.source === source) {
+      // the global card was removed from (or disabled on) its dashboard
+      this._global = null;
+      saveGlobal(null);
+    }
+  }
+
+  _scan(lovelaceConfig) {
+    let result = this._scanCache.get(lovelaceConfig);
+    if (!result) {
+      result = { dashboard: null, global: null };
+      this._collectCards(lovelaceConfig, result);
+      this._scanCache.set(lovelaceConfig, result);
+    }
+    return result;
+  }
+
+  _collectCards(node, result, depth = 0) {
+    if (!node || typeof node !== "object" || depth > 12) return;
 
     if (!Array.isArray(node) && node.type === CARD_TYPE) {
-      const normalized = this._normalizeConfig(node);
-      if (BREAKPOINTS.some((bp) => normalized[`dashboard_${bp}`] === true)) {
-        return normalized;
+      const config = normalizeConfig(node);
+      if (!result.dashboard && hasScope(config, "dashboard")) {
+        result.dashboard = config;
+      }
+      if (!result.global && hasScope(config, "global")) {
+        result.global = config;
       }
     }
 
     for (const value of Object.values(node)) {
-      const found = this._findDashboardCard(value, depth + 1);
-      if (found) return found;
-    }
-    return null;
-  }
-
-  _scheduleDashboardCheck() {
-    clearTimeout(this._dashboardTimer);
-    this._dashboardTimer = setTimeout(() => this._checkDashboard(), 50);
-  }
-
-  _checkDashboard(attempt = 0) {
-    const panel = this._lovelacePanel;
-    this._observePanel(panel);
-    this._observeRoot(panel);
-
-    const header = panel?.shadowRoot
-      ?.querySelector("hui-root")
-      ?.shadowRoot?.querySelector(".header");
-
-    if (panel && (!panel.lovelace?.config || !header)) {
-      if (attempt < 20) {
-        this._dashboardTimer = setTimeout(
-          () => this._checkDashboard(attempt + 1),
-          250,
-        );
-      }
-      return;
-    }
-
-    const dashboardConfig = panel ? this._readDashboardConfig(panel) : null;
-    if (!dashboardConfig) {
-      if (this.dashboardConfig) this._leaveDashboard(header);
-      return;
-    }
-
-    const { applyHeader } = this._matchBreakpoints(dashboardConfig);
-    const sidebarWidth =
-      dashboardConfig.Design === "minimal" ? this._getSidebarWidth() : 0;
-    const state = JSON.stringify([
-      dashboardConfig,
-      applyHeader,
-      sidebarWidth,
-      this.isEditMode(),
-    ]);
-    if (header === this._dashboardHeader && state === this._dashboardState) {
-      return;
-    }
-
-    if (header === this._dashboardHeader) this.resetHeader();
-
-    this.dashboardConfig = dashboardConfig;
-    this._dashboardHeader = header;
-    this._dashboardState = state;
-    this.config = dashboardConfig;
-    this.applyChanges();
-  }
-
-  _leaveDashboard(header) {
-    const previousHeader = this._dashboardHeader;
-    this.dashboardConfig = null;
-    this._dashboardHeader = null;
-    this._dashboardState = null;
-    this.config = this.cardConfig;
-
-    const sameHeader = Boolean(header) && header === previousHeader;
-
-    if (sameHeader) {
-      this.resetHeader();
-    } else if (this._toolbar && previousHeader?.contains(this._toolbar)) {
-      this._toolbar.classList.remove("collapsed", "expanded");
-      this._removeScrollCollapse();
-    }
-
-    const { applyHeader, scope } = this._matchBreakpoints(this.cardConfig);
-    if (
-      applyHeader &&
-      (scope === "global" || (sameHeader && scope === "page"))
-    ) {
-      this.applyChanges();
+      if (result.dashboard && result.global) return;
+      this._collectCards(value, result, depth + 1);
     }
   }
 
@@ -394,24 +319,22 @@ class HeaderPosition {
     if (!panel?.shadowRoot) return;
 
     this._observedPanel = panel;
-    this._panelObserver = new MutationObserver(this._boundCheck);
+    this._panelObserver = new MutationObserver(this._boundSchedule);
     this._panelObserver.observe(panel.shadowRoot, { childList: true });
   }
 
-  _observeRoot(panel) {
-    const root =
-      panel?.shadowRoot?.querySelector("hui-root")?.shadowRoot || null;
+  _observeRoot(root) {
     if (root === this._observedRoot) return;
 
     if (this._rootObserver) {
       this._rootObserver.disconnect();
       this._rootObserver = null;
     }
-    this._observedRoot = null;
+    this._observedRoot = root;
     if (!root) return;
 
-    this._observedRoot = root;
-    this._rootObserver = new MutationObserver(this._boundEdit);
+    // catches edit mode toggles and re-rendered headers
+    this._rootObserver = new MutationObserver(this._boundSchedule);
     this._rootObserver.observe(root, {
       childList: true,
       subtree: true,
@@ -420,271 +343,224 @@ class HeaderPosition {
     });
   }
 
-  applyGlobal() {
-    const header = this.huiRootElement?.querySelector(".header");
-    if (header) this.styleHeader(header);
-
-    this._pageHeaders().forEach((pageHeader) => this.styleHeader(pageHeader));
-  }
-
-  _getSidebarWidth() {
-    if (window.innerWidth < 768) return 0;
-
-    const sidebar = this._haMainRoot?.querySelector("ha-sidebar");
-    if (!sidebar || sidebar.hidden || sidebar.offsetHeight === 0) return 0;
-
-    const rect = sidebar.getBoundingClientRect();
-    if (rect.width === 0 || rect.left < 0 || rect.right <= 0) return 0;
-
-    const style = getComputedStyle(sidebar);
-    if (
-      style.display === "none" ||
-      style.visibility === "hidden" ||
-      style.opacity === "0"
-    )
-      return 0;
-
-    if (rect.left >= window.innerWidth) return 0;
-
-    return rect.width;
-  }
-
-  styleHeader(element) {
-    if (!element) return;
-
-    const design = this.config.Design === "minimal" ? "minimal" : "default";
-    const previous = this._designs.get(element);
-    if (previous && previous !== design) {
-      if (previous === "minimal") this._removeScrollCollapse();
-      this._resetHeaderElement(element);
-    }
-    this._designs.set(element, design);
-
-    if (design === "minimal") {
-      this.styleHeaderMinimal(element);
-    } else {
-      this.styleHeaderDefault(element);
-    }
-  }
-
-  _updateViewTopPadding() {
+  _apply(match, header) {
+    const edit = this.isEditMode();
+    const design = match?.config.Design === "minimal" ? "minimal" : "default";
     const viewContainer =
-      this.huiRootElement?.querySelector("hui-view-container");
-    if (viewContainer) {
-      viewContainer.style.setProperty(
-        "padding-top",
-        "calc(max(var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px)) + var(--view-container-padding-top, 0px))",
-        "important",
-      );
+      header?.getRootNode().querySelector("hui-view-container") || null;
+    const toolbar =
+      header && design === "minimal" && !edit
+        ? header.querySelector(".toolbar")
+        : null;
+    const state = JSON.stringify([match, edit]);
+
+    const unchanged =
+      state === this._state &&
+      viewContainer === this._viewContainer &&
+      toolbar === this._toolbar &&
+      (header
+        ? this._styled.size === 1 &&
+          this._styled.get(header) === design &&
+          Boolean(header.querySelector(`#${STYLE_ID}`))
+        : this._styled.size === 0);
+    if (unchanged) return;
+    this._state = state;
+
+    for (const element of [...this._styled.keys()]) {
+      if (element !== header) this._resetHeaderElement(element);
     }
+    if (header) this._styleHeader(header, design, edit);
+    this._styleViewContainer(viewContainer, design, edit);
+    this._setScrollCollapse(toolbar);
   }
 
-  styleHeaderDefault(element) {
-    this._updateViewTopPadding();
-    if (element.style.top === "auto" && element.style.bottom === "0px") return;
+  _styleHeader(element, design, edit) {
+    const previous = this._styled.get(element);
+    if (previous && previous !== design) this._resetHeaderElement(element);
+    this._styled.set(element, design);
+    element.setAttribute(DESIGN_ATTR, design);
 
-    element.style.setProperty("top", "auto", "important");
-    element.style.setProperty("bottom", "0px", "important");
-    element.style.setProperty("position", "fixed", "important");
-    element.style.setProperty("padding-top", "0px", "important");
+    const css =
+      design === "minimal"
+        ? this._styleHeaderMinimal(element, edit)
+        : this._styleHeaderDefault(element);
 
-    if (isIosWebViewOrStandalone()) {
-      element.style.setProperty("padding-bottom", IOS_INSET, "important");
-    }
-
-    const toolbar = element.querySelector(".toolbar");
-    if (toolbar) {
-      toolbar.style.setProperty("border-bottom", "none", "important");
-      toolbar.style.setProperty(
-        "border-top",
-        "1px solid var(--divider-color, rgba(0, 0, 0, 0.12))",
-        "important",
-      );
-    }
-
-    if (element.querySelector("ha-tab-group")) {
-      let styleEl = element.querySelector(`#${TAB_STYLE_ID}`);
-      if (!styleEl) {
-        styleEl = document.createElement("style");
-        styleEl.id = TAB_STYLE_ID;
-        styleEl.innerHTML = TAB_ACTIVE_CSS;
-        element.appendChild(styleEl);
-      }
-    }
-  }
-
-  styleHeaderMinimal(element) {
-    this._updateViewTopPadding();
-    const bottomInsetHalf = isIosWebViewOrStandalone() ? IOS_INSET : "0px";
-
-    const editMode = this.isEditMode();
-    const editBg = "var(--app-header-edit-background-color, #455a64)";
-    const editText = "var(--app-header-edit-text-color, white)";
-    const headerBg = editMode ? editBg : "transparent";
-    const toolbarBg = editMode
-      ? "transparent"
-      : "var(--app-header-background-color, var(--primary-background-color))";
-    const toolbarRadius = editMode ? "0" : "20px";
-    const toolbarMargin = editMode
-      ? `0 0 ${bottomInsetHalf} 0`
-      : `4px 16px calc(4px + ${bottomInsetHalf}) 16px`;
-    const toolbarShadow = editMode ? "none" : "0 2px 8px rgba(0, 0, 0, 0.15)";
-
-    element.style.setProperty("top", "auto", "important");
-    element.style.setProperty("bottom", "0px", "important");
-    element.style.setProperty("position", "fixed", "important");
-    element.style.setProperty(
-      "left",
-      "var(--ha-sidebar-width, var(--mdc-drawer-width, 0px))",
-      "important",
-    );
-    element.style.setProperty("right", "0", "important");
-    element.style.setProperty("width", "auto", "important");
-    element.style.setProperty("padding", "0", "important");
-    element.style.setProperty("margin", "0", "important");
-    element.style.setProperty("background", headerBg, "important");
-    element.style.setProperty("border", "none", "important");
-    element.style.setProperty("box-shadow", "none", "important");
-    element.style.setProperty("z-index", "999", "important");
-    if (editMode) {
-      element.style.setProperty("color", editText, "important");
-    } else {
-      element.style.removeProperty("color");
-    }
-
-    let styleEl = element.querySelector(`#${MINIMAL_STYLE_ID}`);
+    let styleEl = element.querySelector(`#${STYLE_ID}`);
     if (!styleEl) {
       styleEl = document.createElement("style");
-      styleEl.id = MINIMAL_STYLE_ID;
+      styleEl.id = STYLE_ID;
       element.appendChild(styleEl);
     }
-    styleEl.innerHTML = `
-          :host {
-              background: ${headerBg} !important;
-          }
-          .toolbar {
-              background: ${toolbarBg} !important;
-              border-radius: ${toolbarRadius} !important;
-              width: auto !important;
-              margin: ${toolbarMargin} !important;
-              border: none !important;
-              box-shadow: ${toolbarShadow} !important;
-              transition: all 0.3s ease !important;
-              overflow: hidden !important;
-          }
-          .toolbar > * {
-              transition: all 0.3s ease !important;
-          }
-          .toolbar.collapsed {
+    if (styleEl.textContent !== css) styleEl.textContent = css;
+  }
+
+  _styleHeaderDefault(element) {
+    const s = element.style;
+    s.setProperty("top", "auto", "important");
+    s.setProperty("bottom", "0", "important");
+    s.setProperty("position", "fixed", "important");
+    s.setProperty("padding-top", "0", "important");
+    s.setProperty("padding-bottom", BOTTOM_INSET, "important");
+
+    return `
+      [${DESIGN_ATTR}="default"] .toolbar {
+          border-bottom: none !important;
+          border-top: 1px solid var(--divider-color, rgba(0, 0, 0, 0.12)) !important;
+      }
+      ${TAB_ACTIVE_CSS}
+    `;
+  }
+
+  _styleHeaderMinimal(element, edit) {
+    const headerBg = edit
+      ? "var(--app-header-edit-background-color, #455a64)"
+      : "transparent";
+    const toolbarBg = edit
+      ? "transparent"
+      : "var(--app-header-background-color, var(--primary-background-color))";
+    const toolbarRadius = edit ? "0" : "20px";
+    // In edit mode the tab bar sits below the toolbar, so the inset belongs
+    // to the header itself; the floating pill carries it as margin instead.
+    const headerPaddingBottom = edit ? BOTTOM_INSET : "0";
+    const toolbarMargin = edit
+      ? "0"
+      : `4px 16px calc(4px + ${BOTTOM_INSET}) 16px`;
+    const toolbarShadow = edit ? "none" : "0 2px 8px rgba(0, 0, 0, 0.15)";
+
+    const s = element.style;
+    s.setProperty("top", "auto", "important");
+    s.setProperty("bottom", "0", "important");
+    s.setProperty("position", "fixed", "important");
+    s.setProperty("left", "var(--ha-sidebar-width, 0px)", "important");
+    s.setProperty("right", "0", "important");
+    s.setProperty("width", "auto", "important");
+    s.setProperty("padding", `0 0 ${headerPaddingBottom} 0`, "important");
+    s.setProperty("margin", "0", "important");
+    s.setProperty("background", headerBg, "important");
+    s.setProperty("border", "none", "important");
+    s.setProperty("box-shadow", "none", "important");
+    s.setProperty("z-index", "999", "important");
+
+    return `
+      [${DESIGN_ATTR}="minimal"] .toolbar {
+          background: ${toolbarBg} !important;
+          border-radius: ${toolbarRadius} !important;
+          width: auto !important;
+          margin: ${toolbarMargin} !important;
+          border: none !important;
+          box-shadow: ${toolbarShadow} !important;
+          transition: all 0.3s ease !important;
+          overflow: hidden !important;
+      }
+      [${DESIGN_ATTR}="minimal"] .toolbar > * {
+          transition: all 0.3s ease !important;
+      }
+      @media (max-width: ${MOBILE_MAX_WIDTH}px) {
+          [${DESIGN_ATTR}="minimal"] .toolbar.collapsed {
               border-radius: 50% !important;
               width: 48px !important;
               height: 48px !important;
-              margin: 4px 16px calc(4px + ${bottomInsetHalf}) auto !important;
               display: flex !important;
               align-items: center !important;
               justify-content: center !important;
+              padding: 0 !important;
           }
-          .toolbar.collapsed > *:not(:first-child) {
+          [${DESIGN_ATTR}="minimal"] .toolbar.collapsed > *:not(:first-child) {
               display: none !important;
           }
-          .toolbar.collapsed > :first-child {
+          [${DESIGN_ATTR}="minimal"] .toolbar.collapsed > :first-child {
               margin: 0 !important;
               padding: 0 !important;
           }
-          .toolbar.expanded {
-              border-radius: 20px !important;
-              width: auto !important;
-              height: auto !important;
-          }
-          ha-tab-group {
-              --ha-tab-group-border-radius: ${toolbarRadius} !important;
-          }
-          ${TAB_ACTIVE_CSS}
-      `;
-
-    const toolbar = element.querySelector(".toolbar");
-    if (toolbar) {
-      toolbar.style.setProperty("background", toolbarBg, "important");
-      toolbar.style.setProperty("border-radius", toolbarRadius, "important");
-      toolbar.style.setProperty("margin", toolbarMargin, "important");
-      toolbar.style.setProperty("border", "none", "important");
-      toolbar.style.setProperty("box-shadow", toolbarShadow, "important");
-      toolbar.style.setProperty("transition", "all 0.3s ease", "important");
-      toolbar.style.setProperty("overflow", "hidden", "important");
-
-      if (editMode) {
-        toolbar.style.setProperty("color", editText, "important");
-        this._removeScrollCollapse();
-        toolbar.classList.remove("collapsed", "expanded");
-      } else {
-        toolbar.style.removeProperty("color");
-        this._setupScrollCollapse(toolbar);
       }
-    }
+      [${DESIGN_ATTR}="minimal"] ha-tab-group {
+          --ha-tab-group-border-radius: ${toolbarRadius} !important;
+      }
+      ${TAB_ACTIVE_CSS}
+    `;
   }
 
-  _setupScrollCollapse(toolbar) {
-    if (this._scrollListener) {
-      window.removeEventListener("scroll", this._scrollListener);
+  // The header moved to the bottom: drop the top space HA reserves for it and
+  // reserve the same space at the bottom so the last cards stay visible.
+  _styleViewContainer(container, design, edit) {
+    if (this._viewContainer && this._viewContainer !== container) {
+      this._viewContainer.style.removeProperty("padding-top");
+      this._viewContainer.style.removeProperty("padding-bottom");
     }
-    if (this._clickHandler) {
-      toolbar.removeEventListener("click", this._clickHandler, true);
-    }
+    this._viewContainer = container;
+    if (!container) return;
 
-    this._scrollCollapsed = false;
-    this._scrollExpanded = false;
+    const gap = design === "minimal" && !edit ? " + 8px" : "";
+    const tabBar = edit ? " + var(--tab-bar-height, 56px) - 2px" : "";
+
+    container.style.setProperty(
+      "padding-top",
+      `calc(${SAFE_TOP} + var(--view-container-padding-top, 0px))`,
+      "important",
+    );
+    container.style.setProperty(
+      "padding-bottom",
+      `calc(var(--header-height, 56px)${gap}${tabBar} + ${BOTTOM_INSET} + var(--view-container-padding-bottom, 0px))`,
+      "important",
+    );
+  }
+
+  _setScrollCollapse(toolbar) {
+    if (toolbar === this._toolbar) return;
+    this._removeScrollCollapse();
+    if (!toolbar) return;
+
     this._toolbar = toolbar;
-    this._lastScrollY = 0;
+    let collapsed = false;
+    let expanded = false;
+    let lastScrollY = window.scrollY;
+
+    const setCollapsed = (value) => {
+      collapsed = value;
+      toolbar.classList.toggle("collapsed", value);
+    };
 
     this._scrollListener = () => {
-      if (window.innerWidth >= 768) return;
-
       const scrollY = window.scrollY || document.documentElement.scrollTop || 0;
+      const delta = scrollY - lastScrollY;
+      lastScrollY = scrollY;
+
+      if (window.innerWidth > MOBILE_MAX_WIDTH || expanded || delta === 0) {
+        return;
+      }
+
       const maxScroll =
         document.documentElement.scrollHeight -
         document.documentElement.clientHeight;
-      const atTop = scrollY <= 0;
-      const atBottom = scrollY >= maxScroll;
-      const scrollingDown = scrollY > this._lastScrollY;
-      this._lastScrollY = scrollY;
-
-      if (this._scrollExpanded) return;
-
-      if (atTop || atBottom) return;
-
-      if (scrollingDown && !this._scrollCollapsed) {
-        this._scrollCollapsed = true;
-        toolbar.classList.add("collapsed");
-      } else if (!scrollingDown && this._scrollCollapsed) {
-        this._scrollCollapsed = false;
-        toolbar.classList.remove("collapsed");
+      if (scrollY <= 0) {
+        if (collapsed) setCollapsed(false);
+        return;
       }
+      // fractional device pixel ratios rarely reach maxScroll exactly
+      if (scrollY >= maxScroll - 1) return;
+
+      if (delta > 0 && !collapsed) setCollapsed(true);
+      else if (delta < 0 && collapsed) setCollapsed(false);
     };
 
     this._clickHandler = (e) => {
-      if (!this._scrollCollapsed) return;
+      if (!collapsed) return;
 
-      if (!this._scrollExpanded) {
+      if (!expanded) {
         e.stopImmediatePropagation();
         e.preventDefault();
-        this._scrollExpanded = true;
+        expanded = true;
         toolbar.classList.remove("collapsed");
         toolbar.classList.add("expanded");
       } else {
-        this._scrollExpanded = false;
-        this._scrollCollapsed = false;
-        toolbar.classList.remove("collapsed");
-        toolbar.classList.remove("expanded");
+        expanded = false;
+        collapsed = false;
+        toolbar.classList.remove("collapsed", "expanded");
       }
     };
 
     toolbar.addEventListener("click", this._clickHandler, true);
-
     window.addEventListener("scroll", this._scrollListener, { passive: true });
-  }
-
-  applyHeaderPositionChanges() {
-    this.styleHeader(this.huiRootElement?.querySelector(".header"));
   }
 
   _removeScrollCollapse() {
@@ -692,38 +568,25 @@ class HeaderPosition {
       window.removeEventListener("scroll", this._scrollListener);
       this._scrollListener = null;
     }
-    if (this._clickHandler && this._toolbar) {
-      this._toolbar.removeEventListener("click", this._clickHandler, true);
-      this._clickHandler = null;
-      this._toolbar = null;
+    if (this._toolbar) {
+      if (this._clickHandler) {
+        this._toolbar.removeEventListener("click", this._clickHandler, true);
+      }
+      this._toolbar.classList.remove("collapsed", "expanded");
     }
+    this._clickHandler = null;
+    this._toolbar = null;
   }
 
   _resetHeaderElement(header) {
-    this._designs.delete(header);
+    this._styled.delete(header);
     HEADER_PROPS.forEach((prop) => header.style.removeProperty(prop));
+    header.removeAttribute(DESIGN_ATTR);
 
-    header.querySelector(`#${TAB_STYLE_ID}`)?.remove();
-    header.querySelector(`#${MINIMAL_STYLE_ID}`)?.remove();
-
-    const toolbar = header.querySelector(".toolbar");
-    if (toolbar) {
-      toolbar.classList.remove("collapsed", "expanded");
-      TOOLBAR_PROPS.forEach((prop) => toolbar.style.removeProperty(prop));
-    }
-  }
-
-  resetHeader() {
-    this._removeScrollCollapse();
-
-    this.huiRootElement
-      ?.querySelector("hui-view-container")
-      ?.style.removeProperty("padding-top");
-
-    const appHeader = this.huiRootElement?.querySelector(".header");
-    if (appHeader) this._resetHeaderElement(appHeader);
-
-    this._pageHeaders().forEach((header) => this._resetHeaderElement(header));
+    [STYLE_ID, ...LEGACY_STYLE_IDS].forEach((id) =>
+      header.querySelector(`#${id}`)?.remove(),
+    );
+    header.querySelector(".toolbar")?.classList.remove("collapsed", "expanded");
   }
 }
 
@@ -734,7 +597,16 @@ if (!window.headerPosition) {
 
 class HeaderPositionCard extends HTMLElement {
   setConfig(config) {
-    window.headerPosition.setConfig(config);
+    this.positionConfig = normalizeConfig(config);
+    if (this.isConnected) window.headerPosition.register(this);
+  }
+
+  connectedCallback() {
+    if (this.positionConfig) window.headerPosition.register(this);
+  }
+
+  disconnectedCallback() {
+    window.headerPosition.unregister(this);
   }
 
   set hass(hass) {
@@ -749,6 +621,10 @@ class HeaderPositionCard extends HTMLElement {
       this.innerHTML =
         "<ha-card><div class='card-content'>Header Position Card</div></ha-card>";
     }
+  }
+
+  getCardSize() {
+    return 1;
   }
 
   static getConfigElement() {

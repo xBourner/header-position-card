@@ -40,9 +40,9 @@ By default, Home Assistant locks the navigation header to the top of the screen.
 ## ✨ Features
 
 - 📱 **Device-Specific Positioning** - Move the header to the bottom only on specific devices (e.g., Mobile only, Tablet only, or Desktop).
-- 🌍 **Global Mode** - Apply the custom header position to *all* dashboards at once, rather than on a per-dashboard basis.
-- 🗂️ **Dashboard-Wide Config** - Set the header position once in the dashboard configuration, so it works on every view without adding the card to each one.
-- 🍏 **iOS Compatible** - Carefully optimized to look native and respect safe areas on iOS devices (both with and without a Home Button).
+- 🌍 **Page, Dashboard or Global** - Per breakpoint, move the header only on the view with the card, on every view of the dashboard, or on *all* dashboards at once.
+- 🍏 **iOS & Android Safe Areas** - Notches and camera cutouts stay clear at the top. At the bottom the bar keeps half of the inset on iOS (home indicator) and the full inset on Android (gesture / navigation bar).
+- 📐 **No Hidden Cards** - The space of the header is reserved at the end of the view, so your last cards never disappear behind the bar.
 - 👻 **Invisible Helper** - This card does not display anything on your actual dashboard; it only runs in the background. It is solely visible when you open the Edit mode.
 - 🧠 **100% GUI Editor Ready** - Effortlessly configure the entire card through the visual editor without needing to write YAML.
 
@@ -81,7 +81,16 @@ By default, the card isn't shown on your dashboard layout—it is a purely funct
 
 ### Settings
 
-Choose the device viewports where you want the navbar location to change (similar to the native visibility options in Home Assistant). You can select multiple options, and the header will snap to the bottom on all selected breakpoints.
+Choose the device viewports where you want the navbar location to change (similar to the native visibility options in Home Assistant). Every breakpoint has an **Apply to** dropdown:
+
+- **Off** - the header stays at the top.
+- **Page** - only on the view that contains the card.
+- **Dashboard** - on every view of this dashboard.
+- **Global** - on every dashboard. The global configuration is remembered per device, so open the dashboard with the card once on each device.
+
+The **Design** can be `default` (bar at the bottom edge) or `minimal` (floating pill that collapses while scrolling on mobile).
+
+Full documentation: https://xbourner.github.io/card-docu/header-position-card/
 
 <p align="center">
   <img width="515" alt="Visual Editor GUI" src="https://github.com/user-attachments/assets/eaa2125e-48d7-41f4-b198-29ff4e0858c7">
@@ -91,13 +100,12 @@ Choose the device viewports where you want the navbar location to change (simila
 If you prefer YAML over the Visual Editor, here is an example configuration:
 ```yaml
 type: custom:header-position-card
+Design: default
 Style:
-  - mobile
-  - tablet
-  - desktop
-  - wide
-global_mobile: true
-global_wide: false
+  - mobile          # Page: only the view with this card
+dashboard_tablet: true
+global_desktop: true
+global_wide: true
 ```
 
 
